@@ -571,19 +571,49 @@ def _build_assets(spatial: dict) -> dict:
 
 def _build_border(spatial: dict) -> list[dict]:
     """
-    Build a border spline from the SQMapBoundary actor. CUE4Parse currently
-    only gives us the boundary actor's location (one point). The boundary's
-    actual extent lives on a child component we don't yet extract — until we
-    do, return an empty list and let the build script fall back to the existing baseline border data.
+    Border spline (the playable-area outline) from the SQMapBoundary actor's
+    XYBoundary spline points, in the site's point-list shape. Empty when the
+    layer has no boundary spline.
     """
-    return []
+    points = (spatial.get('mapBoundary') or {}).get('points') or []
+    return [
+        {'point': i, 'location_x': p['x'], 'location_y': p['y'], 'location_z': 0}
+        for i, p in enumerate(points)
+    ]
+
+
+def _build_map_level(spatial: dict) -> dict:
+    """
+    Map-level fields from the layer's SQWorldSettings: the minimap texture
+    it shows and the two world-space corners that texture spans, plus sea
+    level and the helicopter altitude threshold. Returns {} unless the
+    texture and both corners are present, because a texture is only usable
+    together with its own corners.
+    """
+    ws = spatial.get('worldSettings') or {}
+    tex, c0, c1 = ws.get('mapTexture'), ws.get('mapTextureCorner0'), ws.get('mapTextureCorner1')
+    if not (tex and c0 and c1):
+        return {}
+    out = {
+        'minimapTexture': tex,
+        'mapTextureCorners': [
+            {'point': 0, 'location_x': c0['x'], 'location_y': c0['y'], 'location_z': 0},
+            {'point': 1, 'location_x': c1['x'], 'location_y': c1['y'], 'location_z': 0},
+        ],
+    }
+    if ws.get('seaLevel') is not None:
+        out['seaLevel'] = ws['seaLevel']
+    if ws.get('heliAltThreshold') is not None:
+        out['heliAltThreshold'] = ws['heliAltThreshold']
+    return out
 
 
 def translate(spatial: dict, gamemode: str) -> dict[str, Any]:
     """
     Convert a single CUE4Parse spatial JSON dict to site
     layer fragments. Returns a dict with capturePoints, objectives,
-    mapAssets, and assets keys ready to be merged into a layer.
+    mapAssets, assets, border and mapLevel keys ready to be merged into a
+    layer.
     """
     _repair_names_in_place(spatial)
     return {
@@ -591,6 +621,8 @@ def translate(spatial: dict, gamemode: str) -> dict[str, Any]:
         'objectives': _build_objectives(spatial),
         'mapAssets': _build_map_assets(spatial),
         'assets': _build_assets(spatial),
+        'border': _build_border(spatial),
+        'mapLevel': _build_map_level(spatial),
     }
 
 

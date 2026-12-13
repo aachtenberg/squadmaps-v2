@@ -145,7 +145,24 @@ public record MapBoundaryRecord(
     string className,
     double location_x,
     double location_y,
-    double location_z);
+    double location_z,
+    // World-space points of the boundary spline (the playable-area border).
+    List<Point2D> points);
+
+public record Point2D(double x, double y);
+
+/// <summary>
+/// Map-level data from the layer's SQWorldSettings: which minimap texture
+/// the layer shows and the two world-space corners that texture spans.
+/// Squad redraws minimaps with a different extent (10.7 did for five
+/// maps), so the corners have to come from the same SDK as the image.
+/// </summary>
+public record WorldSettingsRecord(
+    string? mapTexture,
+    Point2D? mapTextureCorner0,
+    Point2D? mapTextureCorner1,
+    double? seaLevel,
+    double? heliAltThreshold);
 
 public record LaneLink(string? nodeA, string? nodeB);
 
@@ -184,6 +201,7 @@ public record LayerData(
     List<TeamSpawnEntry> teamSpawnGroups,
     List<TeamSpawnEntry> teamSpawnPoints,
     MapBoundaryRecord? mapBoundary,
+    WorldSettingsRecord? worldSettings,
     LaneGraphRecord? laneGraph,
     CountsRecord counts);
 
@@ -322,7 +340,30 @@ public static class LayerExtractor
             mapBoundary = new MapBoundaryRecord(
                 GetActorLabel(mapBoundaryActor),
                 ClassName(mapBoundaryActor),
-                loc.X, loc.Y, loc.Z);
+                loc.X, loc.Y, loc.Z,
+                ExtractBoundaryPoints(mapBoundaryActor));
+        }
+
+        WorldSettingsRecord? worldSettings = null;
+        var worldSettingsActor = exports
+            .FirstOrDefault(e => ClassName(e).Equals("SQWorldSettings", StringComparison.OrdinalIgnoreCase));
+        if (worldSettingsActor != null)
+        {
+            Point2D? Corner(string prop)
+            {
+                var actor = LoadRef(worldSettingsActor.GetOrDefault<FPackageIndex?>(prop));
+                if (actor == null) return null;
+                var l = GetLocation(actor);
+                return new Point2D(l.X, l.Y);
+            }
+            var texRef = worldSettingsActor.GetOrDefault<FPackageIndex?>("MapTexture");
+            var texName = texRef == null || texRef.IsNull ? null : texRef.ResolvedObject?.Name.Text;
+            worldSettings = new WorldSettingsRecord(
+                texName,
+                Corner("MapTextureCornerZero"),
+                Corner("MapTextureCornerOne"),
+                Number(worldSettingsActor, "SeaLevel"),
+                Number(worldSettingsActor, "HelicoptersAltitudeThreshold"));
         }
 
         LaneGraphRecord? laneGraph = null;
@@ -364,8 +405,46 @@ public static class LayerExtractor
             teamSpawnGroups,
             teamSpawnPoints,
             mapBoundary,
+            worldSettings,
             laneGraph,
             counts);
+    }
+
+    /// <summary>A numeric property that may be serialized as float, double or int.</summary>
+    private static double? Number(UObject obj, string prop)
+    {
+        if (obj.TryGetValue(out float f, prop)) return f;
+        if (obj.TryGetValue(out double d, prop)) return d;
+        if (obj.TryGetValue(out int i, prop)) return i;
+        return null;
+    }
+
+    /// <summary>
+    /// World-space points of an SQMapBoundary's XYBoundary spline. Points are
+    /// stored local to the spline component, so apply its scale and yaw and
+    /// add its world location. Read through JSON because the spline curve
+    /// struct has no typed accessor here.
+    /// </summary>
+    private static List<Point2D> ExtractBoundaryPoints(UObject boundaryActor)
+    {
+        var result = new List<Point2D>();
+        var spline = LoadRef(boundaryActor.GetOrDefault<FPackageIndex?>("XYBoundary"));
+        if (spline == null) return result;
+        var origin = AccumulateWorldLocation(spline);
+        var scale = spline.GetOrDefault("RelativeScale3D", new FVector(1, 1, 1));
+        var yaw = spline.GetOrDefault<FRotator>("RelativeRotation").Yaw * Math.PI / 180.0;
+        var points = Newtonsoft.Json.Linq.JObject.FromObject(spline, JsonSerializer.CreateDefault())
+            .SelectToken("Properties.SplineCurves.Position.Points") as Newtonsoft.Json.Linq.JArray;
+        if (points == null) return result;
+        foreach (var pt in points)
+        {
+            var x = (pt.SelectToken("OutVal.X")?.ToObject<double>() ?? 0) * scale.X;
+            var y = (pt.SelectToken("OutVal.Y")?.ToObject<double>() ?? 0) * scale.Y;
+            result.Add(new Point2D(
+                origin.X + x * Math.Cos(yaw) - y * Math.Sin(yaw),
+                origin.Y + x * Math.Sin(yaw) + y * Math.Cos(yaw)));
+        }
+        return result;
     }
 
     // -- helpers --
@@ -389,9 +468,10 @@ public static class LayerExtractor
         var exports = provider.LoadPackage(packagePath).GetExports().ToList();
         _levelObjects = null;
 
-        // Provider keys may or may not carry a mount prefix: the 10.6 SDK gave
-        // "SquadGame/Content/Maps/...", the 10.7 SDK gives "Content/Maps/...".
-        // Missing the bare form silently drops every external actor.
+        // Provider keys start with the mount point: "SquadGame/Content/Maps/..."
+        // from the project root, or a bare "Content/Maps/..." if the root was
+        // the Content folder. Missing the bare form silently drops every
+        // external actor, so accept both.
         int split;
         if (packagePath.StartsWith("Content/", StringComparison.OrdinalIgnoreCase))
             split = "Content/".Length;
@@ -434,8 +514,13 @@ public static class LayerExtractor
 
     private static string LevelRelativePath(string name, ResolvedObject? outer)
     {
+        // Stop at PersistentLevel, and never include the package itself (the
+        // outermost object). Yehorivka-style external actors keep the level
+        // in their outer chain; OskilRiver's (10.7) hang straight off their
+        // own package, and an import of the same actor names the level. Both
+        // must reduce to the same "Actor.Component" key.
         var parts = new List<string> { name };
-        for (var o = outer; o != null && o.Name.Text != "PersistentLevel"; o = o.Outer)
+        for (var o = outer; o != null && o.Outer != null && o.Name.Text != "PersistentLevel"; o = o.Outer)
             parts.Add(o.Name.Text);
         parts.Reverse();
         return string.Join(".", parts);
@@ -883,8 +968,34 @@ public static class Program
             Console.Error.WriteLine("ERROR: Squad SDK content root not set.");
             Console.Error.WriteLine("  Pass --content-root <path>");
             Console.Error.WriteLine("  Or set the SQUAD_SDK_CONTENT environment variable.");
-            Console.Error.WriteLine("  Example: export SQUAD_SDK_CONTENT=$HOME/SquadEditor/Squad/Content");
+            Console.Error.WriteLine("  Example: export SQUAD_SDK_CONTENT=$HOME/SquadEditor/Squad");
             return 1;
+        }
+
+        Console.WriteLine("=== SquadSpatialExtractor ===");
+
+        if (!Directory.Exists(squadContentRoot))
+        {
+            Console.Error.WriteLine($"ERROR: Squad content root does not exist: {squadContentRoot}");
+            return 1;
+        }
+
+        // The root must be the project folder (the one holding
+        // SquadGame.uproject), not its Content/ subfolder. From Content/,
+        // CUE4Parse never sees Plugins/, so every expansion map (AlBasrah,
+        // BlackCoast, Harju, Sanxian, OskilRiver) is silently left out.
+        if (Directory.GetFiles(squadContentRoot, "*.uproject").Length == 0)
+        {
+            var parent = Path.GetFullPath(Path.Combine(squadContentRoot, ".."));
+            if (Directory.GetFiles(parent, "*.uproject").Length == 0)
+            {
+                Console.Error.WriteLine($"ERROR: no .uproject in {squadContentRoot} or its parent.");
+                Console.Error.WriteLine("  Point --content-root at the Squad project folder (holds SquadGame.uproject).");
+                return 1;
+            }
+            Console.WriteLine($"NOTE: {squadContentRoot} has no .uproject; using the project folder {parent}");
+            Console.WriteLine("      so that expansion maps under Plugins/ are included.");
+            squadContentRoot = parent;
         }
 
         // Resolve output dir: CLI flag > env var > <content-root>/../Saved/SquadMapsExport/spatial
@@ -896,15 +1007,8 @@ public static class Program
             outputDir = savedDir;
         }
 
-        Console.WriteLine("=== SquadSpatialExtractor ===");
-        Console.WriteLine($"Squad content root: {squadContentRoot}");
+        Console.WriteLine($"Project root:       {squadContentRoot}");
         Console.WriteLine($"Output directory:   {outputDir}");
-
-        if (!Directory.Exists(squadContentRoot))
-        {
-            Console.Error.WriteLine($"ERROR: Squad content root does not exist: {squadContentRoot}");
-            return 1;
-        }
         Directory.CreateDirectory(outputDir);
 
         var versions = new VersionContainer(EGame.GAME_Squad);
@@ -971,10 +1075,13 @@ public static class Program
         //   Maps/<MapName>/Gameplay_Layers/<Layer>.umap     (standard PvP layers)
         //   Coop/Maps/*/<Layer>.umap                        (Fireteam / Coop layers)
         //   Coop/Maps/*/Layers/<Layer>.umap                 (some Coop variants)
+        //   Plugins/Expansions/<Map>/Content/Maps/Layers/<Layer>.umap
+        //                                                   (OskilRiver, Squad 10.7+)
         var gameplayLayers = provider.Files
             .Where(kvp => kvp.Key.EndsWith(".umap", StringComparison.OrdinalIgnoreCase)
                        && (kvp.Key.Contains("Gameplay_Layers/", StringComparison.OrdinalIgnoreCase)
-                           || kvp.Key.Contains("Coop/Maps/", StringComparison.OrdinalIgnoreCase)))
+                           || kvp.Key.Contains("Coop/Maps/", StringComparison.OrdinalIgnoreCase)
+                           || kvp.Key.Contains("/Content/Maps/Layers/", StringComparison.OrdinalIgnoreCase)))
             // Exclude base/art/lighting sub-levels (only want the actual gameplay layers)
             .Where(kvp => !kvp.Key.Contains("/Art_Layers/", StringComparison.OrdinalIgnoreCase)
                        && !kvp.Key.Contains("/Lighting/", StringComparison.OrdinalIgnoreCase)
@@ -996,8 +1103,10 @@ public static class Program
         }
         else if (filter != null)
         {
+            // Comma-separated substrings: a layer matches if it contains any.
+            var needles = filter.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             targets = gameplayLayers
-                .Where(p => Path.GetFileNameWithoutExtension(p).Contains(filter, StringComparison.OrdinalIgnoreCase))
+                .Where(p => needles.Any(n => Path.GetFileNameWithoutExtension(p).Contains(n, StringComparison.OrdinalIgnoreCase)))
                 .ToList();
             Console.WriteLine($"Filter: --filter '{filter}' → {targets.Count} match(es)");
         }
@@ -1071,6 +1180,20 @@ public static class Program
                         var label = e.GetOrDefault<string?>("ActorLabel") ?? e.Name;
                         var loc = LayerExtractor.PublicGetLocation(e);
                         Console.WriteLine($"    [{e.Class?.Name.Text}] {label}  @ ({loc.X:F0}, {loc.Y:F0}, {loc.Z:F0})  (export.Name={e.Name})");
+                    }
+                    Console.WriteLine();
+                    Console.WriteLine($"  World settings / map boundary (full JSON, for minimap corners and border):");
+                    foreach (var e in allExports.Where(e => {
+                        var n = e.Class?.Name.Text ?? "";
+                        return n.Equals("SQWorldSettings", StringComparison.OrdinalIgnoreCase)
+                            || n.Equals("SQMapBoundary", StringComparison.OrdinalIgnoreCase)
+                            || (n.Contains("Spline", StringComparison.OrdinalIgnoreCase)
+                                && (e.Outer?.Name.Text ?? "").Contains("Boundary", StringComparison.OrdinalIgnoreCase));
+                    }))
+                    {
+                        var json = JsonConvert.SerializeObject(e, Formatting.Indented);
+                        Console.WriteLine($"    --- [{e.Class?.Name.Text}] {e.Name} (outer={e.Outer?.Name.Text})");
+                        Console.WriteLine(json.Length > 12000 ? json[..12000] + "\n  ... (truncated)" : json);
                     }
                     Console.WriteLine();
                     Console.WriteLine($"  LevelStreaming entries (with transform):");

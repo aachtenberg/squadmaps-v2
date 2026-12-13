@@ -25,18 +25,23 @@ git submodule update --init --recursive scripts/extraction/cue4parse-extractor/C
 
 ## Configure your Squad SDK location
 
-The extractor needs to know where your Squad SDK Content folder lives.
-Two ways to specify it:
+The extractor needs the Squad SDK **project folder**: the `Squad/` directory
+that holds `SquadGame.uproject`, not its `Content/` subfolder. CUE4Parse
+only discovers `Plugins/` from the project folder, and the expansion maps
+(AlBasrah, BlackCoast, Harju, Sanxian, OskilRiver) all live under
+`Squad/Plugins/`. Given `Squad/Content`, the extractor now switches to the
+parent folder and says so; before, it silently skipped those maps. Two
+ways to specify it:
 
 ```bash
 # Option A: environment variable (recommended for repeated runs)
-export SQUAD_SDK_CONTENT=/path/to/Squad/Content
+export SQUAD_SDK_CONTENT=/path/to/Squad
 
 # Option B: --content-root CLI flag (per-run override)
-dotnet run -- --content-root /path/to/Squad/Content --all
+dotnet run -- --content-root /path/to/Squad --all
 ```
 
-The output directory defaults to `<content-root>/../Saved/SquadMapsExport/spatial`.
+The output directory defaults to `<project-folder>/../Saved/SquadMapsExport/spatial`.
 Override with `--out <dir>` if you want it elsewhere.
 
 ## Build & run
@@ -112,12 +117,12 @@ With it, the WP layers extract identically to their non-WP twins.
 
 From Squad 10.7, every layer on Fallujah, Gorodok, Mutaha, Narva and
 Yehorivka is World Partition, including the ones without a `_WP`
-suffix. The 10.7 SDK also changed the provider keys from
-`SquadGame/Content/...` to `Content/...`, which silently matched no
-external actors at all, so those maps extracted empty. The loader now
-accepts both forms. If a whole map ever extracts to zero objects with no
-`(+N external actors)` in the log, check the key format with
-`--find-files <layer name>`.
+suffix, and OskilRiver (a 10.7 expansion map, layers under
+`Plugins/Expansions/OskilRiver/Content/Maps/Layers/`) is WP throughout.
+If a whole map ever extracts to zero objects with no
+`(+N external actors)` in the log, check how the provider names its files
+with `--find-files <layer name>`: the external-actor lookup is built from
+those keys.
 
 ## Why this exists
 

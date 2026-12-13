@@ -60,6 +60,9 @@ dotnet run --no-build -- --filter Manicouagan
 # Diagnostics: print every export of matching .uasset files as JSON
 # (e.g. projectile InitialSpeed / gravity scale for the mortar tool)
 dotnet run --no-build -- --dump-asset Projectiles/BP_Mortarround4
+
+# List the provider's file keys for a layer (mount prefix, WP actors)
+dotnet run --no-build -- --find-files Yehorivka_RAAS_v1
 ```
 
 Output: one `<LayerName>.json` per layer + an `index.json` roll-up.
@@ -106,6 +109,15 @@ falls back to an index of the loaded actors keyed by their path below
 hop: capture zones come out as orphans at raw local offsets, and
 everything under a lane-graph actor shifts by that actor's translation.
 With it, the WP layers extract identically to their non-WP twins.
+
+From Squad 10.7, every layer on Fallujah, Gorodok, Mutaha, Narva and
+Yehorivka is World Partition, including the ones without a `_WP`
+suffix. The 10.7 SDK also changed the provider keys from
+`SquadGame/Content/...` to `Content/...`, which silently matched no
+external actors at all, so those maps extracted empty. The loader now
+accepts both forms. If a whole map ever extracts to zero objects with no
+`(+N external actors)` in the log, check the key format with
+`--find-files <layer name>`.
 
 ## Why this exists
 

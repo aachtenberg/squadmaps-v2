@@ -389,9 +389,18 @@ public static class LayerExtractor
         var exports = provider.LoadPackage(packagePath).GetExports().ToList();
         _levelObjects = null;
 
-        var contentIdx = packagePath.IndexOf("/Content/", StringComparison.OrdinalIgnoreCase);
-        if (contentIdx < 0) return (exports, 0);
-        var split = contentIdx + "/Content/".Length;
+        // Provider keys may or may not carry a mount prefix: the 10.6 SDK gave
+        // "SquadGame/Content/Maps/...", the 10.7 SDK gives "Content/Maps/...".
+        // Missing the bare form silently drops every external actor.
+        int split;
+        if (packagePath.StartsWith("Content/", StringComparison.OrdinalIgnoreCase))
+            split = "Content/".Length;
+        else
+        {
+            var contentIdx = packagePath.IndexOf("/Content/", StringComparison.OrdinalIgnoreCase);
+            if (contentIdx < 0) return (exports, 0);
+            split = contentIdx + "/Content/".Length;
+        }
         var externalPrefix = packagePath[..split] + "__ExternalActors__/" + packagePath[split..] + "/";
 
         var externalPackages = provider.Files.Keys
@@ -832,6 +841,7 @@ public static class Program
         string? squadContentRoot = null;
         string? outputDir = null;
         var dumpAssets = new List<string>();
+        var findFiles = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -852,6 +862,15 @@ public static class Program
                     return 1;
                 }
                 dumpAssets.Add(args[++i]);
+            }
+            else if (arg == "--find-files")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    Console.Error.WriteLine("ERROR: --find-files requires a value.");
+                    return 1;
+                }
+                findFiles.Add(args[++i]);
             }
             else if (arg == "--help" || arg == "-h") { PrintHelp(); return 0; }
         }
@@ -898,6 +917,24 @@ public static class Program
         Console.WriteLine("Initializing file provider...");
         provider.Initialize();
         Console.WriteLine($"  {provider.Files.Count} files seen.");
+
+        // --find-files: print the provider's keys containing a substring and
+        // exit. Shows how CUE4Parse names files (mount prefix, case) when a
+        // path built by hand, like the WP external actor prefix, stops matching.
+        if (findFiles.Count > 0)
+        {
+            foreach (var needle in findFiles)
+            {
+                var matches = provider.Files.Keys
+                    .Where(k => k.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(k => k)
+                    .ToList();
+                Console.WriteLine($"=== --find-files {needle} → {matches.Count} match(es)");
+                foreach (var key in matches.Take(50)) Console.WriteLine($"  {key}");
+                if (matches.Count > 50) Console.WriteLine($"  ... {matches.Count - 50} more");
+            }
+            return 0;
+        }
 
         // --dump-asset: print every export of each matching .uasset as JSON
         // and exit. Used to read blueprint defaults (e.g. projectile
@@ -1166,6 +1203,7 @@ public static class Program
         Console.WriteLine();
         Console.WriteLine("Diagnostics:");
         Console.WriteLine("  --dump-classes            Print actor classes + AttachParent chains for the selected layers");
+        Console.WriteLine("  --find-files <substring>  List provider file keys containing the substring (first 50), then exit");
         Console.WriteLine("  --dump-asset <substring>  Print every export of matching .uasset files as JSON, then exit");
         Console.WriteLine("                            (repeatable; e.g. --dump-asset BP_Mortarround4)");
         Console.WriteLine();

@@ -162,11 +162,45 @@ so the baseline-only fields above carry over. It is then renamed
 ("<Name> WP"), its team configs come from the CSV, and its own CUE4Parse
 spatial data is merged in like any other layer.
 
-New maps: a new layer whose map has no layer in the baseline yet is
-skipped and logged ("SKIPPED, no map-level data"). Squad ships a new
-map's layer assets in the SDK before its level and minimap (OskilRiver
-in 10.7), and a layer without a border, texture corners and minimap
-can't render. It gets picked up once map-level data for it exists.
+New maps: a layer whose map has no layer in the baseline yet (OskilRiver
+in 10.7) is built entirely from SDK data: the minimap texture and its
+two world-space corners from the layer's SQWorldSettings, the border
+from its SQMapBoundary spline, objectives, lanes and spawners from the
+extraction. It needs a tile pyramid for that texture (Stage C); without
+one the layer is skipped and logged. Expansion maps live under
+Squad/Plugins/, and OskilRiver keeps its layers in Maps/Layers/ rather
+than Maps/Gameplay_Layers/, with Invasion umaps named Oskil_Invasion_v*
+(aliased in SPATIAL_NAME_ALIASES).
+
+
+Stage C: Minimap images and tiles (when a Squad update redraws maps)
+---------------------------------------------------------------------
+
+The original pyramid was downloaded from squadmaps.com. Squad redraws
+minimaps (10.7 redid GooseBay, Gorodok, Manicouagan, Yehorivka and
+BlackCoast), so the images now come from the SDK:
+
+1. Export every minimap texture to PNG with the headless editor. The
+   source art is stored in an Unreal-only form, so the editor has to do
+   it (see run_minimap_export.bat for the WSL command):
+
+     export_minimaps_from_sdk.py  ->  <SDK>/Squad/Saved/SquadMapsExport/minimaps/
+
+2. Build tiles (z1-5 WebP), the single image and the thumbnail for each
+   texture that is new or changed. Compare against assets/maps/single/
+   to see which changed; file dates alone are not enough:
+
+     python3 scripts/build_tiles_from_sdk.py \
+         --minimaps-dir <SDK>/Squad/Saved/SquadMapsExport/minimaps \
+         --assets assets  T_Minimap_OskilRiver_Large ...
+
+3. Re-run the site build. A layer switches to the SDK's texture name and
+   corners only when assets/maps/tiles/<texture>/ exists, so unchanged
+   maps keep their old pyramid.
+
+4. Copy the new assets/maps/tiles/<texture>/ and assets/maps/single/
+   files to the server's map folder BEFORE deploying the data: tiles are
+   served from the node, not from the image. Thumbnails are committed.
 
 
 Files in this directory

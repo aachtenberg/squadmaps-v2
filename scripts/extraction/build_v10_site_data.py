@@ -413,6 +413,7 @@ def create_new_layer(layer_csv, map_spatial, mapid_override=None):
         'Sumari': ('Sumari Bala', 'Sumari'),
         'Tallil': ('Tallil Outskirts', 'Tallil'),
         'Yehorivka': ('Yehorivka', 'Yehorivka'),
+        'OskilRiver': ('Oskil River', 'OskilRiver'),
     }
     
     map_key = parts[0]
@@ -493,6 +494,41 @@ def create_new_layer(layer_csv, map_spatial, mapid_override=None):
 # Main transform
 # ---------------------------------------------------------------------------
 
+# Layers whose .umap is named differently from the layer in the SDK CSV.
+SPATIAL_NAME_ALIASES = {
+    'Oskil_Invasion_v1': 'OskilRiver_Invasion_v1',
+    'Oskil_Invasion_v2': 'OskilRiver_Invasion_v2',
+}
+
+
+def border_size_km(border):
+    """'4.0x3.9 km' from a border point list, matching the baseline format."""
+    xs = [p['location_x'] for p in border]
+    ys = [p['location_y'] for p in border]
+    return f"{(max(xs) - min(xs)) / 100000:.1f}x{(max(ys) - min(ys)) / 100000:.1f} km"
+
+
+def sdk_map_level(fragments, tiles_dir):
+    """
+    Map-level fields for a layer straight from the SDK, or {} when they
+    can't be used. They are only usable when a tile pyramid exists for the
+    SDK's texture name (built by scripts/build_tiles_from_sdk.py): most
+    baseline layers still point at a pyramid stored under its old
+    squadmaps.com name, and a texture name is no use without its tiles.
+    """
+    level = fragments.get('mapLevel') or {}
+    tex = level.get('minimapTexture')
+    if not tex or not tiles_dir or not (Path(tiles_dir) / tex).is_dir():
+        return {}
+    level = dict(level)
+    if fragments.get('border'):
+        level['border'] = fragments['border']
+        level['borderType'] = 'spline'
+        level['mapSizeType'] = 'spline'
+        level['mapSize'] = border_size_km(fragments['border'])
+    return level
+
+
 def load_spatial_index(spatial_dir):
     """
     Index every CUE4Parse-extracted spatial JSON by layer name. Returns
@@ -511,13 +547,13 @@ def load_spatial_index(spatial_dir):
             continue
         try:
             with open(jf) as f:
-                index[jf.stem] = json.load(f)
+                index[SPATIAL_NAME_ALIASES.get(jf.stem, jf.stem)] = json.load(f)
         except Exception as e:
             print(f"  WARNING: failed to read {jf}: {e}")
     return index
 
 
-def merge_spatial_into_layer(layer, spatial_data, gamemode):
+def merge_spatial_into_layer(layer, spatial_data, gamemode, tiles_dir=None, new_map=False):
     """
     Selectively merge CUE4Parse-extracted spatial data into a layer.
 
@@ -576,8 +612,31 @@ def merge_spatial_into_layer(layer, spatial_data, gamemode):
             new_map_assets[k] = new_ma_fragment[k]
     layer['mapAssets'] = new_map_assets
 
+    # Map-level: when tiles exist for the SDK's minimap texture, the layer
+    # switches to that texture and its corners together. Squad redraws
+    # minimaps (10.7 did five maps), and the SDK texture is what the game
+    # shows. The border stays the baseline's unless the layer has none.
+    level = sdk_map_level(fragments, tiles_dir)
+    if level:
+        # Leave the corners alone when the texture isn't changing: the
+        # baseline's are the same two points, sometimes listed in the
+        # other order.
+        if (new_map or layer.get('minimapTexture') != level['minimapTexture']
+                or len(layer.get('mapTextureCorners') or []) < 2):
+            layer['minimapTexture'] = level['minimapTexture']
+            layer['mapTextureCorners'] = level['mapTextureCorners']
+        for key in ('seaLevel', 'heliAltThreshold'):
+            if key in level and (new_map or layer.get(key) is None):
+                layer[key] = level[key]
+        if level.get('border') and (new_map or not layer.get('border')):
+            for key in ('border', 'borderType', 'mapSizeType', 'mapSize'):
+                layer[key] = level[key]
+
     # assets: leave the existing baseline intact (richer metadata than
-    # CUE4Parse currently provides)
+    # CUE4Parse currently provides). A layer on a map new to the baseline
+    # has nothing to keep, so it takes the extracted spawners as they are.
+    if new_map:
+        layer['assets'] = fragments['assets']
     return layer
 
 
@@ -590,6 +649,9 @@ def main():
     parser.add_argument('--layers-csv', required=True, help='SquadLayers.csv from the SDK CSV export')
     parser.add_argument('--vehicles-csv', help='SquadVehicleLayers.csv (optional — if provided, adds per-unit vehicle lists with respawn times)')
     parser.add_argument('--spatial-dir', help='CUE4Parse spatial JSON directory (optional but strongly recommended)')
+    parser.add_argument('--tiles-dir', default=str(Path(__file__).resolve().parents[2] / 'assets' / 'maps' / 'tiles'),
+                        help='Tile pyramid directory (default: assets/maps/tiles). A layer takes the SDK minimap '
+                             'texture and corners only when a pyramid for that texture exists here.')
     parser.add_argument('--output', required=True, help='Output JSON path')
     args = parser.parse_args()
 
@@ -657,7 +719,7 @@ def main():
     # Build output layer list
     output_layers = []
     stats = {'updated': 0, 'inherited': 0, 'new_created': 0, 'dropped': 0,
-             'spatial_replaced': 0, 'skipped_no_map': 0}
+             'spatial_replaced': 0, 'skipped_no_map': 0, 'new_map': 0}
 
     # 1. Process common layers: refresh teamConfigs from CSV, replace spatial
     #    from CUE4Parse if available
@@ -680,7 +742,7 @@ def main():
 
         # Refresh spatial from CUE4Parse if we have it
         if name in spatial_index:
-            merge_spatial_into_layer(layer, spatial_index[name], csv_row['cp_type'])
+            merge_spatial_into_layer(layer, spatial_index[name], csv_row['cp_type'], args.tiles_dir)
             stats['spatial_replaced'] += 1
 
         output_layers.append(layer)
@@ -699,6 +761,7 @@ def main():
         # Start from a full copy of the twin so baseline-only data (TC hexes,
         # Destruction phases, protection zones, vehicle flags) carries over,
         # then refresh the CSV-driven fields like a common layer.
+        is_new_map = False
         twin_name = name[:-len('_WP')] if name.endswith('_WP') else None
         if twin_name in existing_by_name:
             new_layer = deepcopy(existing_by_name[twin_name])
@@ -711,13 +774,23 @@ def main():
             stats['inherited'] += 1
             print(f"  {name}: copied from World Partition twin {twin_name}")
         elif mapid not in map_spatial:
-            # A map new to the game (e.g. OskilRiver in 10.7) whose layer
-            # assets ship in the SDK before its level and minimap do. With no
-            # border, texture corners or minimap the layer can't render, so
-            # leave it out until a same-map layer exists in the baseline.
-            stats['skipped_no_map'] += 1
-            print(f"  {name}: SKIPPED, no map-level data for map '{mapid}'")
-            continue
+            # A map new to the game (OskilRiver in 10.7). Everything
+            # map-level has to come from the SDK: the minimap texture and
+            # its corners from the layer's world settings, the border from
+            # its boundary spline. Without them, or without a tile pyramid
+            # for that texture, the layer can't render, so leave it out.
+            level = {}
+            if name in spatial_index:
+                level = sdk_map_level(translate_spatial(deepcopy(spatial_index[name]), csv_row['cp_type']),
+                                      args.tiles_dir)
+            if not level:
+                stats['skipped_no_map'] += 1
+                print(f"  {name}: SKIPPED, no map-level data or tiles for map '{mapid}'")
+                continue
+            new_layer = create_new_layer(csv_row, {mapid: level}, mapid_override=mapid)
+            is_new_map = True
+            stats['new_map'] += 1
+            print(f"  {name}: new map, built from SDK data ({level['minimapTexture']})")
         else:
             new_layer = create_new_layer(csv_row, map_spatial, mapid_override=mapid)
 
@@ -754,7 +827,8 @@ def main():
 
         # CUE4Parse wins over inherited spatial if both are available
         if name in spatial_index:
-            merge_spatial_into_layer(new_layer, spatial_index[name], csv_row['cp_type'])
+            merge_spatial_into_layer(new_layer, spatial_index[name], csv_row['cp_type'],
+                                     args.tiles_dir, new_map=is_new_map)
             stats['spatial_replaced'] += 1
 
         output_layers.append(new_layer)
@@ -801,7 +875,8 @@ def main():
     print(f"  Refreshed from baseline: {stats['updated']}")
     print(f"  New (inherited spatial): {stats['inherited']}")
     print(f"  New (empty spatial): {stats['new_created']}")
-    print(f"  Skipped (map not in SDK yet): {stats['skipped_no_map']}")
+    print(f"  New (new map, built from SDK data): {stats['new_map']}")
+    print(f"  Skipped (no map-level data or tiles): {stats['skipped_no_map']}")
     print(f"  Dropped (no longer in CSV): {stats['dropped']}")
     print(f"  Spatial replaced from CUE4Parse: {stats['spatial_replaced']}")
     

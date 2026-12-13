@@ -557,8 +557,16 @@ def merge_spatial_into_layer(layer, spatial_data, gamemode):
         merged_cp['points'] = cp_new['points']
     layer['capturePoints'] = merged_cp
 
-    # objectives: full replace — CUE4Parse positions/flag names are strictly better
-    layer['objectives'] = fragments['objectives']
+    # objectives: full replace — CUE4Parse positions/flag names are strictly
+    # better — but only when the extraction found any. An empty fragment is
+    # far more likely a failed extraction than a layer that lost all its
+    # objectives (10.7's key-format change made 39 layers extract empty with
+    # exit 0), so keep the baseline and say so instead of wiping it.
+    if fragments['objectives']:
+        layer['objectives'] = fragments['objectives']
+    elif layer.get('objectives'):
+        print(f"  WARNING: {layer.get('rawName')}: spatial JSON has no objectives; "
+              f"keeping {len(layer['objectives'])} from the baseline")
 
     # mapAssets: only fill in categories that CUE4Parse populated
     new_map_assets = dict(layer.get('mapAssets', {}) or {})

@@ -557,8 +557,16 @@ def merge_spatial_into_layer(layer, spatial_data, gamemode):
         merged_cp['points'] = cp_new['points']
     layer['capturePoints'] = merged_cp
 
-    # objectives: full replace — CUE4Parse positions/flag names are strictly better
-    layer['objectives'] = fragments['objectives']
+    # objectives: full replace — CUE4Parse positions/flag names are strictly
+    # better — but only when the extraction found any. An empty fragment is
+    # far more likely a failed extraction than a layer that lost all its
+    # objectives (10.7's key-format change made 39 layers extract empty with
+    # exit 0), so keep the baseline and say so instead of wiping it.
+    if fragments['objectives']:
+        layer['objectives'] = fragments['objectives']
+    elif layer.get('objectives'):
+        print(f"  WARNING: {layer.get('rawName')}: spatial JSON has no objectives; "
+              f"keeping {len(layer['objectives'])} from the baseline")
 
     # mapAssets: only fill in categories that CUE4Parse populated
     new_map_assets = dict(layer.get('mapAssets', {}) or {})
@@ -649,7 +657,7 @@ def main():
     # Build output layer list
     output_layers = []
     stats = {'updated': 0, 'inherited': 0, 'new_created': 0, 'dropped': 0,
-             'spatial_replaced': 0}
+             'spatial_replaced': 0, 'skipped_no_map': 0}
 
     # 1. Process common layers: refresh teamConfigs from CSV, replace spatial
     #    from CUE4Parse if available
@@ -702,6 +710,14 @@ def main():
             new_layer['teamConfigs']['team2']['tickets'] = csv_row['tickets_t2']
             stats['inherited'] += 1
             print(f"  {name}: copied from World Partition twin {twin_name}")
+        elif mapid not in map_spatial:
+            # A map new to the game (e.g. OskilRiver in 10.7) whose layer
+            # assets ship in the SDK before its level and minimap do. With no
+            # border, texture corners or minimap the layer can't render, so
+            # leave it out until a same-map layer exists in the baseline.
+            stats['skipped_no_map'] += 1
+            print(f"  {name}: SKIPPED, no map-level data for map '{mapid}'")
+            continue
         else:
             new_layer = create_new_layer(csv_row, map_spatial, mapid_override=mapid)
 
@@ -785,6 +801,7 @@ def main():
     print(f"  Refreshed from baseline: {stats['updated']}")
     print(f"  New (inherited spatial): {stats['inherited']}")
     print(f"  New (empty spatial): {stats['new_created']}")
+    print(f"  Skipped (map not in SDK yet): {stats['skipped_no_map']}")
     print(f"  Dropped (no longer in CSV): {stats['dropped']}")
     print(f"  Spatial replaced from CUE4Parse: {stats['spatial_replaced']}")
     

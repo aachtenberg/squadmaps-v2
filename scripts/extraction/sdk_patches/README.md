@@ -41,7 +41,7 @@ if len(Teams) < 2:
     continue
 ```
 
-The 10.5.3 SDK (UE 5.7.4) still ships the same broken file, and the
+The 10.5.3, 10.6.0 and 10.7.0 SDKs (UE 5.7.4) still ship the same broken file, and the
 launcher overwrites the patched copy on update, so re-copy after every
 SDK update.
 

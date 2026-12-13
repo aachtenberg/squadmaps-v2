@@ -162,6 +162,12 @@ so the baseline-only fields above carry over. It is then renamed
 ("<Name> WP"), its team configs come from the CSV, and its own CUE4Parse
 spatial data is merged in like any other layer.
 
+New maps: a new layer whose map has no layer in the baseline yet is
+skipped and logged ("SKIPPED, no map-level data"). Squad ships a new
+map's layer assets in the SDK before its level and minimap (OskilRiver
+in 10.7), and a layer without a border, texture corners and minimap
+can't render. It gets picked up once map-level data for it exists.
+
 
 Files in this directory
 -----------------------

@@ -1511,12 +1511,36 @@
     return getNextCaptureOptionsFromSet(remaining, sequence, team);
   }
 
+  // Two capture points are the same physical flag when they sit within 3m of
+  // each other, or carry the same name within 40m. The name rule exists for
+  // layers where each lane places its own copy of a shared flag a few metres
+  // off the others: Oskil River RAAS v2 has "Izyim Line North" in B1/C1 6.5m
+  // from the one in D1/E1, and "Lisna" in B5 34m from E5. Without it the
+  // copies render as stacked markers and capturing one leaves the other
+  // lanes behind (Izyim Line North never led on to Delta's Oxbow). Same-named
+  // points that really are different flags are 60m+ apart on every layer.
+  const SAME_POINT_TOL_UE = 300;
+  const SAME_NAME_TOL_UE = 4000;
+  function normalizePointName(name) {
+    return String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
+  function isSamePhysicalPoint(ax, ay, aName, bx, by, bName) {
+    const dx = ax - bx;
+    const dy = ay - by;
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= SAME_POINT_TOL_UE * SAME_POINT_TOL_UE) return true;
+    if (d2 > SAME_NAME_TOL_UE * SAME_NAME_TOL_UE) return false;
+    const an = normalizePointName(aName);
+    return an !== '' && an === normalizePointName(bName);
+  }
+
   // Find all cluster tokens that have a sub-point at the given coordinates.
   // Used to alias shared physical points across multiple cluster IDs (e.g.
-  // C2 and D2 both have "Cannabis Farm" at the same position).
-  function findClustersAtPosition(layer, x, y, tolerance = 300) {
+  // C2 and D2 both have "Cannabis Farm" at the same position). `name` is the
+  // clicked point's name, for isSamePhysicalPoint's same-name rule.
+  function findClustersAtPosition(layer, x, y, name = '') {
     const objectives = layer.objectives || {};
-    const tol2 = tolerance * tolerance;
+    const tol2 = SAME_POINT_TOL_UE * SAME_POINT_TOL_UE;
     const tokens = new Set();
     for (const [key, obj] of Object.entries(objectives)) {
       const t = normalizeObjectiveToken(key);
@@ -1524,9 +1548,7 @@
       const points = Array.isArray(obj.points) ? obj.points : [];
       for (const p of points) {
         if (!Number.isFinite(p.location_x) || !Number.isFinite(p.location_y)) continue;
-        const dx = p.location_x - x;
-        const dy = p.location_y - y;
-        if (dx * dx + dy * dy <= tol2) {
+        if (isSamePhysicalPoint(p.location_x, p.location_y, p.name, x, y, name)) {
           tokens.add(t);
           break;
         }
@@ -2066,14 +2088,10 @@
     // reliably merge near-duplicates — any two points straddling a cell
     // boundary will hash to different cells no matter the cell size.
     const renderedPositions = [];
-    const DEDUPE_TOL_UE = 300; // 3m; genuinely distinct capture points are
-                               // separated by thousands of UE on every map.
-    const DEDUPE_TOL_SQ = DEDUPE_TOL_UE * DEDUPE_TOL_UE;
-    const positionAlreadyRendered = (x, y, list = renderedPositions) => {
+    // isSamePhysicalPoint decides what counts as a near-duplicate.
+    const positionAlreadyRendered = (x, y, name, list = renderedPositions) => {
       for (const p of list) {
-        const dx = p.x - x;
-        const dy = p.y - y;
-        if (dx * dx + dy * dy <= DEDUPE_TOL_SQ) return true;
+        if (isSamePhysicalPoint(p.x, p.y, p.name, x, y, name)) return true;
       }
       return false;
     };
@@ -2088,7 +2106,7 @@
       const x = sel?.x ?? entry.position?.x;
       const y = sel?.y ?? entry.position?.y;
       if (Number.isFinite(x) && Number.isFinite(y)) {
-        capturedPositions.push({ x, y });
+        capturedPositions.push({ x, y, name: sel?.name || getSolePointName(entry, layer) });
       }
     }
 
@@ -2203,9 +2221,9 @@
         for (const sp of pointsToRender) {
           // Dedupe markers that share a physical position. Captured clusters
           // get priority — uncaptured ones at a captured position are hidden.
-          if (positionAlreadyRendered(sp.x, sp.y)) continue;
-          if (!isCaptured && positionAlreadyRendered(sp.x, sp.y, capturedPositions)) continue;
-          renderedPositions.push({ x: sp.x, y: sp.y });
+          if (positionAlreadyRendered(sp.x, sp.y, sp.name)) continue;
+          if (!isCaptured && positionAlreadyRendered(sp.x, sp.y, sp.name, capturedPositions)) continue;
+          renderedPositions.push({ x: sp.x, y: sp.y, name: sp.name });
           renderedSubPoints.push(sp);
 
           const size = isLookahead ? 32 : 36;
@@ -2289,15 +2307,16 @@
         // so drawLaneLines can still find the token when walking pointsOrder,
         // otherwise the line jumps over the deduped cluster entirely.
         let skipMarker = false;
+        const soleName = getSolePointName(entry, layer);
         if (!isMain) {
           const px = entry.position.x;
           const py = entry.position.y;
-          if (positionAlreadyRendered(px, py)) {
+          if (positionAlreadyRendered(px, py, soleName)) {
             skipMarker = true;
-          } else if (!isCaptured && positionAlreadyRendered(px, py, capturedPositions)) {
+          } else if (!isCaptured && positionAlreadyRendered(px, py, soleName, capturedPositions)) {
             skipMarker = true;
           } else {
-            renderedPositions.push({ x: px, y: py });
+            renderedPositions.push({ x: px, y: py, name: soleName });
           }
         }
 
@@ -2331,7 +2350,7 @@
             // Next-capture: click to advance the capture sequence
             marker.on('click', () => {
               stagingFocus = null;
-              advanceCaptureSequence(layer, entryToken, entry.position);
+              advanceCaptureSequence(layer, entryToken, { ...entry.position, name: soleName });
             });
           } else if (isCaptured && lastCapturedTokens.has(entryToken) && styleAsLane && !isAAS) {
             // Last captured: click to uncapture
@@ -2359,7 +2378,7 @@
     // Draw connecting lines along the lane (or AAS path)
     if (lane && lanePositions.length > 1) {
       if (isAAS) {
-        drawAASLines(lanePositions);
+        drawAASLines(lane, lanePositions);
       } else {
         drawLaneLines(lane, lanePositions);
       }
@@ -2382,7 +2401,7 @@
     stagingFocus = null;
     let aliases = [token];
     if (position && Number.isFinite(position.x) && Number.isFinite(position.y)) {
-      const found = findClustersAtPosition(layer, position.x, position.y);
+      const found = findClustersAtPosition(layer, position.x, position.y, position.name);
       found.delete(token);
       aliases = [token, ...found];
     }
@@ -2566,16 +2585,38 @@
   }
 
   // Draw solid lines connecting AAS objectives in order
-  function drawAASLines(lanePositions) {
+  // Connect the fixed path in capture order: main, 1, 2, ..., other main.
+  // lanePositions arrives in marker render order, which puts both mains
+  // first, so walking it directly drew a straight main-to-main line and left
+  // the last flag unconnected.
+  function drawAASLines(path, lanePositions) {
     const teamColor = activeTeam === 'team1' ? '#4a7a3a' : '#8b4513';
-    for (let i = 0; i < lanePositions.length - 1; i++) {
-      const from = lanePositions[i];
-      const to = lanePositions[i + 1];
+    const byToken = new Map();
+    for (const lp of lanePositions) {
+      if (lp.pos && !byToken.has(lp.token)) byToken.set(lp.token, lp);
+    }
+    const ordered = [];
+    for (const name of (path.pointsOrder || [])) {
+      const lp = byToken.get(normalizeObjectiveToken(name));
+      if (lp && !ordered.includes(lp)) ordered.push(lp);
+    }
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const from = ordered[i];
+      const to = ordered[i + 1];
       L.polyline(
         [[from.pos.y, from.pos.x], [to.pos.y, to.pos.x]],
         { color: teamColor, weight: 3, opacity: 0.8 }
       ).addTo(markerGroup);
     }
+  }
+
+  // Name of a cluster's one capture point, for same-flag matching. Empty for
+  // multi-point clusters (their sub-points carry their own names) and on AAS,
+  // where every cluster is its own fixed flag.
+  function getSolePointName(entry, layer) {
+    if (layer?.gamemode === 'AAS') return '';
+    const points = getSubPoints(entry.objective);
+    return points.length === 1 ? points[0].name : '';
   }
 
   // Get individual sub-points from an objective's points array
